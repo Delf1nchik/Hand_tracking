@@ -141,6 +141,19 @@ class HandReading:
 
         return all(self.fingers_up)
 
+    @property
+    def single_finger_gesture(self) -> Optional[int]:
+
+        """Return the raised finger index when exactly one finger is up.
+
+        0 = thumb, 1 = index, 2 = middle, 3 = ring, 4 = pinky.
+        """
+
+        if sum(self.fingers_up) != 1:
+            return None
+
+        return self.fingers_up.index(True)
+
     def pinch_distance(self) -> float:
 
         x1, y1 = self.thumb_tip
@@ -475,6 +488,52 @@ class DrawingCanvas:
         self._last_points[hand_key] = point
 
     # --------------------------------------------------------
+    # ERASE
+    # --------------------------------------------------------
+
+    def erase_to(
+        self,
+        hand_key: str,
+        point: Tuple[int, int],
+    ) -> None:
+
+        """Erase the canvas under the fingertip."""
+
+        last = self._last_points.get(hand_key)
+        eraser_size = max(self.brush_size * 3, 18)
+
+        if last is not None:
+
+            distance = math.hypot(
+                point[0] - last[0],
+                point[1] - last[1],
+            )
+
+            if distance <= MAX_JUMP_DISTANCE:
+
+                cv2.line(
+                    self.canvas,
+                    last,
+                    point,
+                    (0, 0, 0),
+                    eraser_size,
+                    cv2.LINE_AA,
+                )
+
+        else:
+
+            cv2.circle(
+                self.canvas,
+                point,
+                max(1, eraser_size // 2),
+                (0, 0, 0),
+                -1,
+                cv2.LINE_AA,
+            )
+
+        self._last_points[hand_key] = point
+
+    # --------------------------------------------------------
     # RELEASE
     # --------------------------------------------------------
 
@@ -683,13 +742,31 @@ def draw_hud(
 
             color = COLOR_RIGHT
 
-        if reading.is_pointer_gesture:
+        finger_gesture = reading.single_finger_gesture
+
+        if reading.is_open_palm:
+
+            gesture = "CLEAR"
+
+        elif finger_gesture == 0:
+
+            gesture = "ERASER"
+
+        elif finger_gesture == 1:
 
             gesture = "DRAWING"
 
-        elif reading.is_open_palm:
+        elif finger_gesture == 2:
 
-            gesture = "CLEAR"
+            gesture = "COLOR"
+
+        elif finger_gesture == 3:
+
+            gesture = "BRUSH +"
+
+        elif finger_gesture == 4:
+
+            gesture = "BRUSH -"
 
         else:
 
@@ -793,11 +870,8 @@ def draw_footer(frame) -> None:
     h, w = frame.shape[:2]
 
     text = (
-        "q: quit   "
-        "s: screenshot   "
-        "c: clear   "
-        "1-4: color   "
-        "+/-: brush size"
+        "Thumb: erase   Index: draw   Middle: color   "
+        "Ring: brush +   Pinky: brush -   Open palm: clear"
     )
 
     cv2.putText(
@@ -863,6 +937,10 @@ def main() -> None:
 
     fps_counter = FPSCounter()
 
+    # Remember the previous gesture for each detected hand.
+    # This prevents color/brush actions from repeating every frame.
+    previous_gestures: Dict[str, Optional[int]] = {}
+
     screenshot_dir = os.path.join(
         os.path.dirname(
             os.path.abspath(__file__)
@@ -880,14 +958,13 @@ def main() -> None:
     print()
     print("Hand tracking started.")
     print()
-    print("Point with only your index finger to draw.")
-    print("Open your palm to clear the canvas.")
-    print("Press q to quit.")
-    print("Press s to save a screenshot.")
-    print("Press c to clear.")
-    print("Press 1 to 4 to change brush color.")
-    print("Press + or = to increase brush size.")
-    print("Press - or _ to decrease brush size.")
+    print("Thumb: erase.")
+    print("Index finger: draw.")
+    print("Middle finger: change brush color.")
+    print("Ring finger: increase brush size.")
+    print("Pinky: decrease brush size.")
+    print("Open palm: clear the canvas.")
+    print("Press q to quit, s to save a screenshot, c to clear.")
     print()
 
     try:
@@ -937,28 +1014,50 @@ def main() -> None:
                     hand_key
                 )
 
+                finger_gesture = reading.single_finger_gesture
+                previous_gesture = previous_gestures.get(hand_key)
+
                 # --------------------------------------------
-                # Drawing gesture
+                # Thumb: erase continuously
                 # --------------------------------------------
 
-                if reading.is_pointer_gesture:
+                if finger_gesture == 0:
 
-                    # Smooth the raw fingertip.
-                    smooth_point = (
-                        canvas.smooth_point(
-                            hand_key,
-                            reading.index_tip,
-                        )
+                    smooth_point = canvas.smooth_point(
+                        hand_key,
+                        reading.thumb_tip,
                     )
 
-                    # Draw using the smoothed point.
+                    canvas.erase_to(
+                        hand_key,
+                        smooth_point,
+                    )
+
+                    cv2.circle(
+                        frame,
+                        smooth_point,
+                        max(canvas.brush_size * 2, 12),
+                        (255, 255, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+
+                # --------------------------------------------
+                # Index finger: draw continuously
+                # --------------------------------------------
+
+                elif finger_gesture == 1:
+
+                    smooth_point = canvas.smooth_point(
+                        hand_key,
+                        reading.index_tip,
+                    )
+
                     canvas.stroke_to(
                         hand_key,
                         smooth_point,
                     )
 
-                    # Draw a cursor around the smoothed
-                    # fingertip instead of the noisy raw point.
                     cv2.circle(
                         frame,
                         smooth_point,
@@ -968,7 +1067,6 @@ def main() -> None:
                         cv2.LINE_AA,
                     )
 
-                    # Small center point.
                     cv2.circle(
                         frame,
                         smooth_point,
@@ -980,12 +1078,32 @@ def main() -> None:
 
                 else:
 
-                    canvas.release(
-                        hand_key
-                    )
+                    canvas.release(hand_key)
 
                 # --------------------------------------------
-                # Open palm
+                # Middle, ring and pinky: one action per pose
+                # --------------------------------------------
+
+                if finger_gesture is not None and finger_gesture != previous_gesture:
+
+                    if finger_gesture == 2:
+
+                        current_color = BRUSH_COLORS.index(canvas.brush_color)
+                        next_color = (current_color + 1) % len(BRUSH_COLORS)
+                        canvas.cycle_color(next_color)
+
+                    elif finger_gesture == 3:
+
+                        canvas.resize_brush(2)
+
+                    elif finger_gesture == 4:
+
+                        canvas.resize_brush(-2)
+
+                previous_gestures[hand_key] = finger_gesture
+
+                # --------------------------------------------
+                # Open palm clears the canvas
                 # --------------------------------------------
 
                 if reading.is_open_palm:
@@ -993,7 +1111,7 @@ def main() -> None:
                     should_clear = True
 
                 # --------------------------------------------
-                # Pinch
+                # Pinch indicator
                 # --------------------------------------------
 
                 draw_pinch_indicator(
@@ -1012,6 +1130,12 @@ def main() -> None:
                     canvas.reset_hand(
                         key
                     )
+
+            for key in list(previous_gestures.keys()):
+
+                if key not in active_hand_keys:
+
+                    previous_gestures.pop(key, None)
 
             # ------------------------------------------------
             # Clear canvas
@@ -1087,37 +1211,6 @@ def main() -> None:
 
                 canvas.clear()
 
-            # Increase brush
-            elif key in (
-                ord("+"),
-                ord("="),
-            ):
-
-                canvas.resize_brush(
-                    2
-                )
-
-            # Decrease brush
-            elif key in (
-                ord("-"),
-                ord("_"),
-            ):
-
-                canvas.resize_brush(
-                    -2
-                )
-
-            # Colors
-            elif key in (
-                ord("1"),
-                ord("2"),
-                ord("3"),
-                ord("4"),
-            ):
-
-                canvas.cycle_color(
-                    key - ord("1")
-                )
 
     finally:
 
