@@ -3,6 +3,10 @@ from __future__ import annotations
 import math
 import os
 import time
+import json
+import socket
+import struct
+import subprocess
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -16,6 +20,12 @@ import mediapipe as mp
 # ============================================================
 
 CAM_INDEX = 0
+
+# OpenPose is distributed with a Python 3.7 binding. The main
+# application can continue using its normal Python environment.
+OPENPOSE_ROOT = r"C:\OpenPose\openpose"
+OPENPOSE_PYTHON = r"C:\Users\Artem\AppData\Local\Programs\Python\Python37\python.exe"
+OPENPOSE_HELPER = "openpose_worker.py"
 
 # 640 x 480 gives better real time responsiveness on weaker
 # laptops than 1280 x 720.
@@ -302,6 +312,207 @@ class HandTracker:
 
         self._hands.close()
 
+
+class OpenPoseBridge:
+    """Communicate with the Python 3.7 OpenPose worker over localhost."""
+
+    def __init__(self) -> None:
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(1)
+        self._server.settimeout(35)
+
+        port = self._server.getsockname()[1]
+        helper_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            OPENPOSE_HELPER,
+        )
+
+        if not os.path.isfile(OPENPOSE_PYTHON):
+            self._server.close()
+            raise FileNotFoundError(
+                f"Python 3.7 not found: {OPENPOSE_PYTHON}"
+            )
+        if not os.path.isfile(helper_path):
+            self._server.close()
+            raise FileNotFoundError(
+                f"OpenPose helper not found: {helper_path}"
+            )
+
+        env = os.environ.copy()
+        env["PATH"] = (
+            os.path.join(OPENPOSE_ROOT, "bin")
+            + os.pathsep
+            + os.path.join(OPENPOSE_ROOT, "bin", "x64", "Release")
+            + os.pathsep
+            + env.get("PATH", "")
+        )
+
+        self._process = subprocess.Popen(
+            [OPENPOSE_PYTHON, helper_path, str(port), OPENPOSE_ROOT],
+            cwd=OPENPOSE_ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        try:
+            self._connection, _ = self._server.accept()
+            self._connection.settimeout(5)
+        except Exception:
+            self._process.terminate()
+            self._process.wait(timeout=5)
+            self._server.close()
+            raise RuntimeError(
+                "OpenPose worker could not start. Check the OpenPose installation."
+            )
+        finally:
+            self._server.close()
+
+    @staticmethod
+    def _receive_exact(connection, size: int) -> bytes:
+        chunks = []
+        remaining = size
+        while remaining:
+            chunk = connection.recv(remaining)
+            if not chunk:
+                raise ConnectionError("OpenPose worker disconnected.")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    @staticmethod
+    def _fingers_up(points, label: str) -> List[bool]:
+        # Compare finger extension relative to the wrist, not image Y.
+        # This is less sensitive to a tilted or rotated hand.
+        wrist = points[0]
+
+        def visible(index):
+            return points[index][2] >= 0.10
+
+        def wrist_distance(index):
+            return math.hypot(
+                points[index][0] - wrist[0],
+                points[index][1] - wrist[1],
+            )
+
+        thumb_up = (
+            visible(0) and visible(3) and visible(4)
+            and wrist_distance(4) > wrist_distance(3) * 1.12
+        )
+
+        fingers = [thumb_up]
+        for tip_idx, pip_idx in ((8, 6), (12, 10), (16, 14), (20, 18)):
+            extended = (
+                visible(0) and visible(tip_idx) and visible(pip_idx)
+                and wrist_distance(tip_idx) > wrist_distance(pip_idx) * 1.12
+            )
+            fingers.append(extended)
+
+        return fingers
+
+    @staticmethod
+    def _draw_hand(frame, points) -> None:
+        connections = [
+            (0, 1), (1, 2), (2, 3), (3, 4),
+            (0, 5), (5, 6), (6, 7), (7, 8),
+            (0, 9), (9, 10), (10, 11), (11, 12),
+            (0, 13), (13, 14), (14, 15), (15, 16),
+            (0, 17), (17, 18), (18, 19), (19, 20),
+            (5, 9), (9, 13), (13, 17),
+        ]
+        for a, b in connections:
+            if points[a][2] >= 0.10 and points[b][2] >= 0.10:
+                cv2.line(
+                    frame,
+                    (int(points[a][0]), int(points[a][1])),
+                    (int(points[b][0]), int(points[b][1])),
+                    (80, 220, 120),
+                    2,
+                    cv2.LINE_AA,
+                )
+        for x, y, confidence in points:
+            if confidence >= 0.10:
+                cv2.circle(
+                    frame,
+                    (int(x), int(y)),
+                    3,
+                    (0, 180, 255),
+                    -1,
+                    cv2.LINE_AA,
+                )
+
+    def process(self, frame_bgr) -> List[HandReading]:
+        encoded_ok, encoded = cv2.imencode(
+            ".jpg",
+            frame_bgr,
+            [cv2.IMWRITE_JPEG_QUALITY, 85],
+        )
+        if not encoded_ok:
+            return []
+
+        payload = encoded.tobytes()
+        self._connection.sendall(struct.pack("!I", len(payload)) + payload)
+
+        response_size = struct.unpack(
+            "!I",
+            self._receive_exact(self._connection, 4),
+        )[0]
+        if response_size == 0:
+            return []
+
+        response = json.loads(
+            self._receive_exact(self._connection, response_size).decode("utf-8")
+        )
+
+        readings: List[HandReading] = []
+        for hand in response.get("hands", []):
+            points = hand["points"]
+            if len(points) != 21:
+                continue
+
+            label = hand["label"]
+            points_px = [
+                (int(point[0]), int(point[1]))
+                for point in points
+            ]
+            confidence = sum(point[2] for point in points) / 21.0
+
+            readings.append(
+                HandReading(
+                    label=label,
+                    confidence=confidence,
+                    landmarks_px=points_px,
+                    fingers_up=self._fingers_up(points, label),
+                )
+            )
+            self._draw_hand(frame_bgr, points)
+
+        return readings
+
+    def close(self) -> None:
+        connection = getattr(self, "_connection", None)
+        if connection is not None:
+            try:
+                connection.sendall(struct.pack("!I", 0))
+            except OSError:
+                pass
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+        process = getattr(self, "_process", None)
+        if process is not None and process.poll() is None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
 
 # ============================================================
 # DRAWING CANVAS
@@ -658,11 +869,12 @@ def draw_hud(
     fps: float,
     readings: List[HandReading],
     canvas: DrawingCanvas,
+    model_name: str = "MediaPipe",
 ) -> None:
 
     h, w = frame.shape[:2]
 
-    panel_h = 100 + 34 * max(
+    panel_h = 134 + 34 * max(
         len(readings),
         1,
     )
@@ -715,7 +927,18 @@ def draw_hud(
         cv2.LINE_AA,
     )
 
-    y = 66
+    cv2.putText(
+        frame,
+        f"Model: {model_name}  (1/2 to switch)",
+        (16, 68),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        COLOR_TEXT,
+        1,
+        cv2.LINE_AA,
+    )
+
+    y = 100
 
     if not readings:
 
@@ -929,6 +1152,8 @@ def main() -> None:
     ) or FRAME_HEIGHT
 
     tracker = HandTracker()
+    openpose_tracker = None
+    active_model = "MediaPipe"
 
     canvas = DrawingCanvas(
         actual_w,
@@ -964,6 +1189,7 @@ def main() -> None:
     print("Ring finger: increase brush size.")
     print("Pinky: decrease brush size.")
     print("Open palm: clear the canvas.")
+    print("Press 1 for MediaPipe, 2 for OpenPose.")
     print("Press q to quit, s to save a screenshot, c to clear.")
     print()
 
@@ -987,10 +1213,19 @@ def main() -> None:
                 1,
             )
 
-            # Process hand tracking.
-            readings = tracker.process(
-                frame
-            )
+            # Process hand tracking with the selected model.
+            if active_model == "MediaPipe":
+                readings = tracker.process(frame)
+            else:
+                try:
+                    readings = openpose_tracker.process(frame)
+                except (OSError, ConnectionError, ValueError, json.JSONDecodeError) as error:
+                    print(f"OpenPose communication error: {error}")
+                    openpose_tracker.close()
+                    openpose_tracker = None
+                    active_model = "MediaPipe"
+                    readings = tracker.process(frame)
+                    previous_gestures.clear()
 
             fps = fps_counter.tick()
 
@@ -1162,6 +1397,7 @@ def main() -> None:
                 fps,
                 readings,
                 canvas,
+                active_model,
             )
 
             draw_footer(
@@ -1179,8 +1415,35 @@ def main() -> None:
 
             key = cv2.waitKey(1) & 0xFF
 
+            # Model switching
+            if key == ord("1"):
+                if active_model != "MediaPipe":
+                    if openpose_tracker is not None:
+                        openpose_tracker.close()
+                        openpose_tracker = None
+                    active_model = "MediaPipe"
+                    previous_gestures.clear()
+                    for hand_key in canvas.active_keys():
+                        canvas.reset_hand(hand_key)
+                    print("Selected model: MediaPipe")
+
+            elif key == ord("2"):
+                if active_model != "OpenPose":
+                    print("Starting OpenPose... please wait.")
+                    try:
+                        openpose_tracker = OpenPoseBridge()
+                        active_model = "OpenPose"
+                        previous_gestures.clear()
+                        for hand_key in canvas.active_keys():
+                            canvas.reset_hand(hand_key)
+                        print("Selected model: OpenPose")
+                    except Exception as error:
+                        openpose_tracker = None
+                        active_model = "MediaPipe"
+                        print(f"Could not start OpenPose: {error}")
+
             # Quit
-            if key == ord("q"):
+            elif key == ord("q"):
 
                 break
 
@@ -1215,6 +1478,9 @@ def main() -> None:
     finally:
 
         tracker.close()
+
+        if openpose_tracker is not None:
+            openpose_tracker.close()
 
         cap.release()
 
