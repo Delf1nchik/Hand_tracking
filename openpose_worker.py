@@ -55,10 +55,17 @@ def main():
     import pyopenpose as op
 
     wrapper = op.WrapperPython()
+    # Настраиваем OpenPose под GPU и более высокую скорость в реальном времени.
+    # hand_detector=3 (body keypoints -> hand boxes) хорошо работает с телом,
+    # но при плохой видимости плеч/локтей может терять кисть; при необходимости можно сравнить с 0.
     params = {
         "model_folder": os.path.join(openpose_root, "models"),
+        "num_gpu": 1,
+        "num_gpu_start": 0,
+        "net_resolution": "-1x256",
         "hand": True,
         "hand_detector": 3,
+        "hand_net_resolution": "256x256",
         "face": False,
         "render_pose": 0,
         "number_people_max": 1,
@@ -116,8 +123,6 @@ def main():
                     if group.ndim != 3 or group.shape[0] == 0:
                         continue
 
-                    # This drawing application is intended for one user.
-                    # Use the first detected person's hand for each side.
                     person_points = group[0]
                     if person_points.shape[0] != 21:
                         continue
@@ -130,9 +135,11 @@ def main():
                         ]
                         for point in person_points
                     ]
-                    visible_points = sum(1 for point in points if point[2] >= 0.10)
-                    wrist_visible = points[0][2] >= 0.05
-                    if not wrist_visible or visible_points < 6:
+
+                    # Снижаем пороги видимости, чтобы кисть реже пропадала при поворотах и движении.
+                    visible_points = sum(1 for point in points if point[2] >= 0.04)
+                    any_strong_point = any(point[2] >= 0.12 for point in points)
+                    if visible_points < 3 and not any_strong_point:
                         continue
 
                     detected_hands.append({
