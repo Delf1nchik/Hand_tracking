@@ -8,6 +8,7 @@ import json
 import socket
 import struct
 import subprocess
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -16,6 +17,7 @@ import numpy as np
 import mediapipe as mp
 
 from hand_pose import finger_states
+from hand_motion import UndoSwipe
 
 
 def _register_nvidia_dlls() -> None:
@@ -154,6 +156,7 @@ class GestureStabilizer:
     locked_until_neutral: bool = False
     last_trigger_time: float = 0.0
     previous_gesture: Optional[int] = None
+    undo_swipe: UndoSwipe = field(default_factory=UndoSwipe)
 
     def tool(self, gesture: Optional[int]) -> Optional[int]:
         # A one-frame transition through a pointing pose should leave no mark.
@@ -236,6 +239,16 @@ class HandReading:
     @property
     def is_open_palm(self) -> bool:
         return all(self.fingers_up)
+
+    @property
+    def is_v_pose(self) -> bool:
+        return self.fingers_up == [False, True, True, False, False]
+
+    @property
+    def palm_center(self) -> Tuple[float, float]:
+        # Fingertips can wiggle while the palm stays still.
+        xs, ys = zip(*(self.landmarks_px[i] for i in (0, 5, 9, 13, 17)))
+        return sum(xs) / len(xs), sum(ys) / len(ys)
 
     @property
     def single_finger_gesture(self) -> Optional[int]:
@@ -559,6 +572,7 @@ class HandAssociator:
 class DrawingCanvas:
     def __init__(self, width: int, height: int) -> None:
         self.canvas = np.zeros((height, width, 3), dtype=np.uint8)
+        self._history = deque(maxlen=20)
         self._last_points: Dict[str, Optional[Tuple[int, int]]] = {}
         self._smooth_points: Dict[str, Optional[Tuple[int, int]]] = {}
         self._previous_raw_points: Dict[str, Optional[Tuple[int, int]]] = {}
@@ -609,6 +623,7 @@ class DrawingCanvas:
         return smoothed
 
     def stroke_to(self, hand_key: str, point: Tuple[int, int]) -> None:
+        self._begin_stroke()
         last = self._last_points.get(hand_key)
         if last is not None:
             cv2.line(
@@ -631,6 +646,7 @@ class DrawingCanvas:
         self._last_points[hand_key] = point
 
     def erase_to(self, hand_key: str, point: Tuple[int, int]) -> None:
+        self._begin_stroke()
         last = self._last_points.get(hand_key)
         eraser_size = max(self.brush_size * 3, 18)
         if last is not None:
@@ -669,8 +685,32 @@ class DrawingCanvas:
     def active_keys(self):
         return list(self._smooth_points.keys())
 
+    def _begin_stroke(self) -> None:
+        # Simultaneous strokes share a checkpoint until both hands release.
+        if not any(point is not None for point in self._last_points.values()):
+            self._checkpoint()
+
+    def _checkpoint(self) -> None:
+        if not self._history or not np.array_equal(self.canvas, self._history[-1]):
+            self._history.append(self.canvas.copy())
+
+    def undo(self) -> bool:
+        # Erasing empty space should not consume an undo.
+        while self._history:
+            previous = self._history.pop()
+            if not np.array_equal(previous, self.canvas):
+                self.canvas[:] = previous
+                self._end_strokes()
+                return True
+        return False
+
     def clear(self) -> None:
-        self.canvas[:] = 0
+        if self.canvas.any():
+            self._checkpoint()
+            self.canvas[:] = 0
+        self._end_strokes()
+
+    def _end_strokes(self) -> None:
         self._last_points.clear()
         self._smooth_points.clear()
         self._previous_raw_points.clear()
@@ -730,6 +770,8 @@ def draw_hud(
     for i, reading in enumerate(readings):
         color = COLOR_LEFT if reading.label == "Left" else COLOR_RIGHT
         action = "Clear" if reading.is_open_palm else actions.get(reading.single_finger_gesture, "")
+        if reading.is_v_pose:
+            action = "<- Undo"
         count = "?" if None in reading.fingers_up else str(reading.total_fingers)
         text = f"{reading.label}  {reading.confidence:.0%}    {count} up   {action}"
         y = 55 + i * 22
@@ -762,7 +804,7 @@ def draw_hands(frame, readings: List[HandReading]) -> None:
 
 def draw_footer(frame) -> None:
     h, w = frame.shape[:2]
-    text = "1 MP   2 OpenPose   3 DWPose       H HUD   L Landmarks   S Save   C Clear   Q Quit"
+    text = "1 MP   2 OpenPose   3 DWPose    H HUD   L Landmarks   Z Undo   S Save   C Clear   Q Quit"
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = min(0.43, (w - 32) / cv2.getTextSize(text, font, 1, 1)[0][0])
     panel = frame[h - 32:h - 6, 8:w - 8]
@@ -797,6 +839,14 @@ def main() -> None:
     show_landmarks = True
 
     canvas = DrawingCanvas(actual_w, actual_h)
+    notice = ""
+    notice_until = 0.0
+
+    def undo_action() -> None:
+        nonlocal notice, notice_until
+        notice = "Undone" if canvas.undo() else "Nothing to undo"
+        notice_until = time.monotonic() + 1.0
+
     fps_counter = FPSCounter()
     hands = HandAssociator()
     stabilizers: Dict[str, GestureStabilizer] = {}
@@ -850,12 +900,18 @@ def main() -> None:
             fps = fps_counter.tick()
             active_hands = hands.match(readings)
             should_clear = False
+            should_undo = False
+            now = time.monotonic()
             if show_landmarks:
                 draw_hands(frame, readings)
 
             for hand_key, reading in active_hands.items():
                 if hand_key not in stabilizers:
                     stabilizers[hand_key] = GestureStabilizer()
+
+                center = reading.palm_center if reading.is_v_pose else None
+                if stabilizers[hand_key].undo_swipe.update(now, center, actual_w):
+                    should_undo = True
 
                 finger_gesture = reading.single_finger_gesture
                 tool = stabilizers[hand_key].tool(finger_gesture)
@@ -906,12 +962,18 @@ def main() -> None:
 
             if should_clear:
                 canvas.clear()
+            elif should_undo:
+                undo_action()
 
             canvas.composite_onto(frame)
             if show_hud:
                 ordered = [active_hands[key] for key in sorted(active_hands)]
                 draw_hud(frame, fps, inference_ms, ordered, canvas, active_model)
                 draw_footer(frame)
+                if now < notice_until:
+                    pos = (actual_w - 155, 30)
+                    cv2.putText(frame, notice, pos, cv2.FONT_HERSHEY_SIMPLEX, .5, COLOR_BG, 3, cv2.LINE_AA)
+                    cv2.putText(frame, notice, pos, cv2.FONT_HERSHEY_SIMPLEX, .5, COLOR_TEXT, 1, cv2.LINE_AA)
 
             cv2.imshow(window_name, frame)
             key = cv2.waitKey(1) & 0xFF
@@ -956,6 +1018,8 @@ def main() -> None:
                         reset_tracking()
                         print(f"Could not start DWPose: {error}")
 
+            elif key == ord("z"):
+                undo_action()
             elif key == ord("h"):
                 show_hud = not show_hud
             elif key == ord("l"):

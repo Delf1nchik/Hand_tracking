@@ -26,6 +26,7 @@ separate installation and Python 3.7 worker. Check `OPENPOSE_ROOT` and
 | `1` / `2` / `3` | Select MediaPipe / OpenPose / DWPose |
 | `h` | Toggle status panel and keyboard hints |
 | `l` | Toggle hand landmarks |
+| `z` | Undo the last canvas action |
 | `s` | Save the current view in `screenshots/` |
 | `c` | Clear the canvas |
 | `q` | Quit |
@@ -39,11 +40,18 @@ separate installation and Python 3.7 worker. Check `OPENPOSE_ROOT` and
 | Middle alone | Cycle color |
 | Ring alone | Increase brush size |
 | Pinky alone | Decrease brush size |
+| Index and middle only (V), swipe left | Undo the last canvas action |
 | All five | Clear the canvas after five consecutive frames |
 
 Drawing and erasing start on the second consecutive frame. Hold a color or
 size gesture for four frames, then release it before repeating. The HUD
 shows the thumb-to-index distance in pixels when both tips are visible.
+
+For **undo**, hold up two fingers until the HUD shows `<- Undo`, then move
+the whole hand left across about a fifth of the mirrored view in half a
+second. Lower the fingers before repeating. The last 20 canvas actions
+are kept in memory, including erasing and clearing. Overlapping strokes
+from two hands count as one action.
 
 ## How it works
 
