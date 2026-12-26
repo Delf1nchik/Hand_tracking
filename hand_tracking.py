@@ -15,6 +15,8 @@ import cv2
 import numpy as np
 import mediapipe as mp
 
+from hand_pose import finger_states
+
 
 def _register_nvidia_dlls() -> None:
     """Подключает каталоги с CUDA/cuDNN DLL из пакетов nvidia-* до импорта onnxruntime."""
@@ -80,11 +82,9 @@ GESTURE_COOLDOWN_SEC = 0.55
 DRAW_RELEASE_GRACE_FRAMES = 2
 
 COLOR_BG = (18, 18, 18)
-COLOR_ACCENT = (0, 210, 255)
 COLOR_TEXT = (235, 235, 235)
-COLOR_LEFT = (255, 140, 0)
-COLOR_RIGHT = (0, 200, 120)
-COLOR_PINCH = (60, 60, 255)
+COLOR_LEFT = (255, 200, 100)
+COLOR_RIGHT = (176, 244, 94)
 
 BRUSH_COLORS = [
     (255, 255, 0),
@@ -103,16 +103,15 @@ MAX_BRUSH_SIZE = 40
 # ============================================================
 
 FINGER_TIPS = [4, 8, 12, 16, 20]
-FINGER_PIPS = [3, 6, 10, 14, 18]
 
 THUMB_TIP_IDX = 4
 INDEX_TIP_IDX = 8
 
 HAND_CONNECTIONS = [
     (0, 1), (1, 2), (2, 3), (3, 4),
-    (0, 5), (5, 6), (6, 7), (7, 8),
-    (0, 9), (9, 10), (10, 11), (11, 12),
-    (0, 13), (13, 14), (14, 15), (15, 16),
+    (2, 5), (5, 6), (6, 7), (7, 8),
+    (9, 10), (10, 11), (11, 12),
+    (13, 14), (14, 15), (15, 16),
     (0, 17), (17, 18), (18, 19), (19, 20),
     (5, 9), (9, 13), (13, 17),
 ]
@@ -154,6 +153,13 @@ class GestureStabilizer:
     neutral_frames: int = 0
     locked_until_neutral: bool = False
     last_trigger_time: float = 0.0
+    previous_gesture: Optional[int] = None
+
+    def tool(self, gesture: Optional[int]) -> Optional[int]:
+        # A one-frame transition through a pointing pose should leave no mark.
+        confirmed = gesture in (0, 1) and gesture == self.previous_gesture
+        self.previous_gesture = gesture
+        return gesture if confirmed else None
 
     def update(self, raw_gesture: Optional[int]) -> Optional[int]:
         now = time.time()
@@ -200,11 +206,24 @@ class HandReading:
     label: str
     confidence: float
     landmarks_px: List[Tuple[int, int]]
-    fingers_up: List[bool]
+    fingers_up: List[Optional[bool]]
+    visible: np.ndarray
+
+    @classmethod
+    def from_points(cls, label, confidence, xy, scores=None, threshold=0.0, depth=None) -> HandReading:
+        xy = np.asarray(xy, dtype=float)
+        visible = np.isfinite(xy).all(axis=1)
+        if scores is not None:
+            visible &= np.asarray(scores) >= threshold
+        geometry = xy if depth is None else np.column_stack((xy, depth))
+        visible &= np.isfinite(geometry).all(axis=1)
+        pixels = [(int(x), int(y)) if ok else (0, 0)
+                  for (x, y), ok in zip(xy, visible)]
+        return cls(label, confidence, pixels, finger_states(geometry, visible), visible)
 
     @property
     def total_fingers(self) -> int:
-        return sum(self.fingers_up)
+        return self.fingers_up.count(True)
 
     @property
     def index_tip(self) -> Tuple[int, int]:
@@ -220,9 +239,13 @@ class HandReading:
 
     @property
     def single_finger_gesture(self) -> Optional[int]:
-        if sum(self.fingers_up) != 1:
+        if None in self.fingers_up or self.total_fingers != 1:
             return None
         return self.fingers_up.index(True)
+
+    @property
+    def pinch_visible(self) -> bool:
+        return bool(self.visible[4] and self.visible[8])
 
     def pinch_distance(self) -> float:
         x1, y1 = self.thumb_tip
@@ -242,9 +265,6 @@ class HandTracker:
         tracking_confidence: float = TRACKING_CONFIDENCE,
     ) -> None:
         self._mp_hands = mp.solutions.hands
-        self._mp_draw = mp.solutions.drawing_utils
-        self._mp_styles = mp.solutions.drawing_styles
-
         self._hands = self._mp_hands.Hands(
             static_image_mode=False,
             max_num_hands=max_hands,
@@ -265,55 +285,16 @@ class HandTracker:
 
         h, w = frame_bgr.shape[:2]
 
-        for hand_landmarks, handedness in zip(
-            results.multi_hand_landmarks,
-            results.multi_handedness,
+        for hand, handedness in zip(
+            results.multi_hand_landmarks, results.multi_handedness
         ):
-            label = handedness.classification[0].label
-            confidence = handedness.classification[0].score
-
-            points_px = [
-                (int(lm.x * w), int(lm.y * h))
-                for lm in hand_landmarks.landmark
-            ]
-            fingers_up = self._fingers_up(hand_landmarks.landmark, label)
-
-            readings.append(
-                HandReading(
-                    label=label,
-                    confidence=confidence,
-                    landmarks_px=points_px,
-                    fingers_up=fingers_up,
-                )
-            )
-            self._draw_landmarks(frame_bgr, hand_landmarks)
+            side = handedness.classification[0]
+            xy = [(lm.x * w, lm.y * h) for lm in hand.landmark]
+            # MediaPipe image depth uses the same scale as normalized x.
+            depth = [lm.z * w for lm in hand.landmark]
+            readings.append(HandReading.from_points(side.label, side.score, xy, depth=depth))
 
         return readings
-
-    def _draw_landmarks(self, frame_bgr, hand_landmarks) -> None:
-        self._mp_draw.draw_landmarks(
-            frame_bgr,
-            hand_landmarks,
-            self._mp_hands.HAND_CONNECTIONS,
-            self._mp_styles.get_default_hand_landmarks_style(),
-            self._mp_styles.get_default_hand_connections_style(),
-        )
-
-    @staticmethod
-    def _fingers_up(landmarks, label: str) -> List[bool]:
-        fingers = []
-        thumb_tip_x = landmarks[FINGER_TIPS[0]].x
-        thumb_pip_x = landmarks[FINGER_PIPS[0]].x
-
-        if label == "Right":
-            fingers.append(thumb_tip_x < thumb_pip_x - 0.02)
-        else:
-            fingers.append(thumb_tip_x > thumb_pip_x + 0.02)
-
-        for tip_idx, pip_idx in zip(FINGER_TIPS[1:], FINGER_PIPS[1:]):
-            fingers.append(landmarks[tip_idx].y < landmarks[pip_idx].y - 0.015) #по y сравнивает координаты. Чем выше точка на экране, тем меньше её y
-
-        return fingers
 
     def close(self) -> None:
         self._hands.close()
@@ -388,47 +369,6 @@ class OpenPoseBridge:
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    @staticmethod
-    def _fingers_up(points) -> List[bool]:
-        wrist = points[0]
-
-        def visible(index: int) -> bool:
-            return points[index][2] >= 0.04
-
-        def wrist_distance(index: int) -> float:
-            return math.hypot(
-                points[index][0] - wrist[0],
-                points[index][1] - wrist[1],
-            )
-
-        thumb_up = (
-            visible(0)
-            and visible(3)
-            and visible(4)
-            and wrist_distance(4) > wrist_distance(3) * 1.10
-        )
-
-        fingers = [thumb_up]
-        for tip_idx, pip_idx in ((8, 6), (12, 10), (16, 14), (20, 18)):
-            extended = (
-                visible(0)
-                and visible(tip_idx)
-                and visible(pip_idx)
-                and wrist_distance(tip_idx) > wrist_distance(pip_idx) * 1.10
-            )
-            fingers.append(extended)
-
-        return fingers
-
-    @staticmethod
-    def _draw_hand(frame, points_px: List[Tuple[int, int]], confidences: List[float]) -> None:
-        for a, b in HAND_CONNECTIONS:
-            if confidences[a] >= 0.04 and confidences[b] >= 0.04:
-                cv2.line(frame, points_px[a], points_px[b], (80, 220, 120), 2, cv2.LINE_AA)
-        for pt, conf in zip(points_px, confidences):
-            if conf >= 0.04:
-                cv2.circle(frame, pt, 3, (0, 180, 255), -1, cv2.LINE_AA)
-
     def process(self, frame_bgr) -> List[HandReading]:
         encoded_ok, encoded = cv2.imencode(
             ".jpg",
@@ -455,20 +395,11 @@ class OpenPoseBridge:
             if len(points) != 21:
                 continue
 
-            label = hand["label"]
-            points_px = [(int(pt[0]), int(pt[1])) for pt in points]
-            confidences = [pt[2] for pt in points]
-            confidence = sum(confidences) / 21.0
-
-            readings.append(
-                HandReading(
-                    label=label,
-                    confidence=confidence,
-                    landmarks_px=points_px,
-                    fingers_up=self._fingers_up(points),
-                )
-            )
-            self._draw_hand(frame_bgr, points_px, confidences)
+            data = np.asarray(points, dtype=float)
+            scores = data[:, 2]
+            readings.append(HandReading.from_points(
+                hand["label"], float(scores.mean()), data[:, :2], scores, 0.04
+            ))
 
         return readings
 
@@ -544,53 +475,6 @@ class DWPoseTracker:
             )
             self.active_device = "cpu"
 
-    @staticmethod
-    def _fingers_up(points_xy: np.ndarray, scores: np.ndarray) -> List[bool]:
-        wrist = points_xy[0]
-
-        def visible(index: int) -> bool:
-            return float(scores[index]) >= 0.20
-
-        def wrist_distance(index: int) -> float:
-            return math.hypot(
-                float(points_xy[index][0] - wrist[0]),
-                float(points_xy[index][1] - wrist[1]),
-            )
-
-        thumb_up = (
-            visible(0)
-            and visible(3)
-            and visible(4)
-            and wrist_distance(4) > wrist_distance(3) * 1.10
-        )
-
-        fingers = [thumb_up]
-        for tip_idx, pip_idx in ((8, 6), (12, 10), (16, 14), (20, 18)):
-            extended = (
-                visible(0)
-                and visible(tip_idx)
-                and visible(pip_idx)
-                and wrist_distance(tip_idx) > wrist_distance(pip_idx) * 1.10
-            )
-            fingers.append(extended)
-
-        return fingers
-
-    @staticmethod
-    def _draw_hand(
-        frame,
-        points_px: List[Tuple[int, int]],
-        scores: np.ndarray,
-        label: str,
-    ) -> None:
-        line_color = (255, 170, 40) if label == "Left" else (80, 230, 140)
-        for a, b in HAND_CONNECTIONS:
-            if scores[a] >= 0.20 and scores[b] >= 0.20:
-                cv2.line(frame, points_px[a], points_px[b], line_color, 2, cv2.LINE_AA)
-        for pt, conf in zip(points_px, scores):
-            if conf >= 0.20:
-                cv2.circle(frame, pt, 3, (0, 210, 255), -1, cv2.LINE_AA)
-
     def process(self, frame_bgr) -> List[HandReading]:
         keypoints, scores = self._wholebody(frame_bgr)
         readings: List[HandReading] = []
@@ -620,23 +504,52 @@ class DWPoseTracker:
             if mean_conf < DWPOSE_MIN_CONFIDENCE or visible_count < 6:
                 continue
 
-            points_px = [(int(pt[0]), int(pt[1])) for pt in hand_xy]
-            fingers_up = self._fingers_up(hand_xy, hand_conf)
-
-            readings.append(
-                HandReading(
-                    label=label,
-                    confidence=mean_conf,
-                    landmarks_px=points_px,
-                    fingers_up=fingers_up,
-                )
-            )
-            self._draw_hand(frame_bgr, points_px, hand_conf, label)
+            readings.append(HandReading.from_points(
+                label, mean_conf, hand_xy[:, :2], hand_conf, 0.20
+            ))
 
         return readings
 
     def close(self) -> None:
         self._wholebody = None
+
+
+# ============================================================
+# HAND ASSOCIATION
+# ============================================================
+
+class HandAssociator:
+    """Match up to two hands to the previous frame, regardless of detection order."""
+
+    def __init__(self) -> None:
+        self.previous: Dict[str, HandReading] = {}
+
+    def match(self, readings: List[HandReading]) -> Dict[str, HandReading]:
+        # A side label can briefly flip. Prefer nearby wrists in that case.
+        candidates = []
+        for i, hand in enumerate(readings):
+            for key, old in self.previous.items():
+                if hand.visible[0] and old.visible[0]:
+                    distance = math.dist(hand.landmarks_px[0], old.landmarks_px[0])
+                    if distance <= MAX_JUMP_DISTANCE:
+                        penalty = 50 if hand.label != old.label else 0
+                        candidates.append((distance + penalty, i, key))
+
+        matched = {}
+        used = set()
+        for _, i, key in sorted(candidates):
+            if key not in matched and i not in used:
+                matched[key] = readings[i]
+                used.add(i)
+
+        for i, hand in enumerate(readings):
+            if i not in used:
+                # Do not reuse an old slot until its gesture state is released.
+                slot = next(str(n) for n in range(2 * MAX_HANDS)
+                            if str(n) not in self.previous and str(n) not in matched)
+                matched[slot] = hand
+        self.previous = matched
+        return matched
 
 
 # ============================================================
@@ -649,7 +562,7 @@ class DrawingCanvas:
         self._last_points: Dict[str, Optional[Tuple[int, int]]] = {}
         self._smooth_points: Dict[str, Optional[Tuple[int, int]]] = {}
         self._previous_raw_points: Dict[str, Optional[Tuple[int, int]]] = {}
-        self._speeds: Dict[str, float] = {}
+        self._tools: Dict[str, int] = {}
         self._release_grace: Dict[str, int] = {}
 
         self.brush_color = BRUSH_COLORS[0]
@@ -667,7 +580,6 @@ class DrawingCanvas:
         if previous is None:
             self._smooth_points[hand_key] = point
             self._previous_raw_points[hand_key] = point
-            self._speeds[hand_key] = 0.0
             return point
 
         if previous_raw is not None:
@@ -677,7 +589,6 @@ class DrawingCanvas:
         else:
             speed = 0.0
 
-        self._speeds[hand_key] = speed
         self._previous_raw_points[hand_key] = point
 
         raw_jump = math.hypot(point[0] - previous[0], point[1] - previous[1])
@@ -743,10 +654,17 @@ class DrawingCanvas:
         self._last_points[hand_key] = point
 
     def soft_release(self, hand_key: str) -> None:
+        if hand_key not in self._last_points:
+            return
         grace = self._release_grace.get(hand_key, 0) + 1
         self._release_grace[hand_key] = grace
         if grace > DRAW_RELEASE_GRACE_FRAMES:
-            self._last_points[hand_key] = None
+            self.reset_hand(hand_key)
+
+    def select_tool(self, hand_key: str, tool: int) -> None:
+        if self._tools.get(hand_key) != tool:
+            self.reset_hand(hand_key)
+            self._tools[hand_key] = tool
 
     def active_keys(self):
         return list(self._smooth_points.keys())
@@ -756,15 +674,15 @@ class DrawingCanvas:
         self._last_points.clear()
         self._smooth_points.clear()
         self._previous_raw_points.clear()
-        self._speeds.clear()
+        self._tools.clear()
         self._release_grace.clear()
 
     def reset_hand(self, hand_key: str) -> None:
-        self._last_points[hand_key] = None
-        self._smooth_points[hand_key] = None
-        self._previous_raw_points[hand_key] = None
-        self._speeds[hand_key] = 0.0
-        self._release_grace[hand_key] = 0
+        self._last_points.pop(hand_key, None)
+        self._smooth_points.pop(hand_key, None)
+        self._previous_raw_points.pop(hand_key, None)
+        self._tools.pop(hand_key, None)
+        self._release_grace.pop(hand_key, None)
 
     def composite_onto(self, frame) -> None:
         mask = cv2.cvtColor(self.canvas, cv2.COLOR_BGR2GRAY) > 0
@@ -796,111 +714,60 @@ def draw_hud(
     canvas: DrawingCanvas,
     model_name: str = "MediaPipe",
 ) -> None:
-    panel_h = 160 + 34 * max(len(readings), 1)
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (0, 0), (430, panel_h), COLOR_BG, thickness=-1)
-    cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
+    # Keep the camera view clear, even with both hands in frame.
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    height = 38 + 22 * max(1, len(readings))
+    panel = frame[8:8 + height, 8:342]
+    cv2.addWeighted(panel, 0.39, np.full_like(panel, COLOR_BG), 0.61, 0, panel)
+    title = f"{model_name}   {fps:.0f} FPS   {inference_ms:.1f} ms"
+    cv2.putText(frame, title, (18, 30), font, 0.46, COLOR_TEXT, 1, cv2.LINE_AA)
+    cv2.circle(frame, (300, 25), 5, canvas.brush_color, -1, cv2.LINE_AA)
+    cv2.putText(frame, str(canvas.brush_size), (312, 30), font, 0.43, COLOR_TEXT, 1, cv2.LINE_AA)
 
-    cv2.putText(
-        frame,
-        f"FPS: {fps:4.1f}  |  Infer: {inference_ms:5.1f} ms",
-        (16, 34),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.72,
-        COLOR_ACCENT,
-        2,
-        cv2.LINE_AA,
-    )
-
-    cv2.circle(frame, (385, 27), canvas.brush_size, canvas.brush_color, -1, cv2.LINE_AA)
-    cv2.circle(frame, (385, 27), canvas.brush_size, (255, 255, 255), 1, cv2.LINE_AA)
-
-    cv2.putText(
-        frame,
-        f"Model: {model_name}  (1: MP | 2: OpenPose | 3: DWPose)",
-        (16, 68),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
-        COLOR_TEXT,
-        1,
-        cv2.LINE_AA,
-    )
-
-    y = 100
     if not readings:
-        cv2.putText(
-            frame,
-            "No hand detected",
-            (16, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            COLOR_TEXT,
-            1,
-            cv2.LINE_AA,
-        )
-        y += 34
-
-    gesture_names = {
-        0: "ERASER",
-        1: "DRAWING",
-        2: "COLOR",
-        3: "BRUSH +",
-        4: "BRUSH -",
-    }
-
-    for reading in readings:
+        cv2.putText(frame, "No hand detected", (18, 55), font, 0.44, COLOR_TEXT, 1, cv2.LINE_AA)
+    actions = {0: "Erase", 1: "Draw", 2: "Color", 3: "Brush +", 4: "Brush -"}
+    for i, reading in enumerate(readings):
         color = COLOR_LEFT if reading.label == "Left" else COLOR_RIGHT
-        finger_gesture = reading.single_finger_gesture
-        gesture = "CLEAR" if reading.is_open_palm else gesture_names.get(finger_gesture, "")
-
-        text = (
-            f"{reading.label}: {reading.total_fingers} finger(s) "
-            f"(conf {reading.confidence:.2f}) {gesture}"
-        )
-        cv2.putText(frame, text, (16, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
-        y += 34
-
-    if readings:
-        dist = readings[0].pinch_distance()
-        cv2.putText(
-            frame,
-            f"Pinch dist: {dist:5.0f}px",
-            (16, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
-            COLOR_PINCH,
-            2,
-            cv2.LINE_AA,
-        )
+        action = "Clear" if reading.is_open_palm else actions.get(reading.single_finger_gesture, "")
+        count = "?" if None in reading.fingers_up else str(reading.total_fingers)
+        text = f"{reading.label}  {reading.confidence:.0%}    {count} up   {action}"
+        y = 55 + i * 22
+        cv2.putText(frame, text, (18, y), font, 0.44, color, 1, cv2.LINE_AA)
+        if reading.pinch_visible:
+            pinch = f"{reading.pinch_distance():.0f} px"
+            cv2.putText(frame, pinch, (266, y), font, 0.42, COLOR_TEXT, 1, cv2.LINE_AA)
 
 
-def draw_pinch_indicator(frame, reading: HandReading) -> None:
-    p1 = reading.thumb_tip
-    p2 = reading.index_tip
-    mid = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
-
-    cv2.line(frame, p1, p2, COLOR_PINCH, 2, cv2.LINE_AA)
-    cv2.circle(frame, p1, 6, COLOR_PINCH, -1, cv2.LINE_AA)
-    cv2.circle(frame, p2, 6, COLOR_PINCH, -1, cv2.LINE_AA)
-    cv2.circle(frame, mid, 4, (255, 255, 255), -1, cv2.LINE_AA)
+def draw_hands(frame, readings: List[HandReading]) -> None:
+    if not readings:
+        return
+    overlay = frame.copy()
+    for hand in readings:
+        color = COLOR_LEFT if hand.label == "Left" else COLOR_RIGHT
+        points = hand.landmarks_px
+        for a, b in HAND_CONNECTIONS:
+            if hand.visible[a] and hand.visible[b]:
+                cv2.line(overlay, points[a], points[b], color, 1, cv2.LINE_AA)
+        for i, point in enumerate(points):
+            if not hand.visible[i]:
+                continue
+            if i in FINGER_TIPS:
+                cv2.circle(overlay, point, 3, color, 1, cv2.LINE_AA)
+                cv2.circle(overlay, point, 1, (255, 255, 255), -1, cv2.LINE_AA)
+            else:
+                cv2.circle(overlay, point, 1, COLOR_TEXT, -1, cv2.LINE_AA)
+    cv2.addWeighted(overlay, 0.82, frame, 0.18, 0, frame)
 
 
 def draw_footer(frame) -> None:
-    h, _ = frame.shape[:2]
-    text = (
-        "Thumb: erase   Index: draw   Middle: color   "
-        "Ring: brush +   Pinky: brush -   Open palm: clear"
-    )
-    cv2.putText(
-        frame,
-        text,
-        (16, h - 18),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
-        (150, 150, 150),
-        1,
-        cv2.LINE_AA,
-    )
+    h, w = frame.shape[:2]
+    text = "1 MP   2 OpenPose   3 DWPose       H HUD   L Landmarks   S Save   C Clear   Q Quit"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = min(0.43, (w - 32) / cv2.getTextSize(text, font, 1, 1)[0][0])
+    panel = frame[h - 32:h - 6, 8:w - 8]
+    cv2.addWeighted(panel, 0.4, np.full_like(panel, COLOR_BG), 0.6, 0, panel)
+    cv2.putText(frame, text, (16, h - 14), font, scale, COLOR_TEXT, 1, cv2.LINE_AA)
 
 
 # ============================================================
@@ -926,11 +793,21 @@ def main() -> None:
     openpose_tracker: Optional[OpenPoseBridge] = None
     dwpose_tracker: Optional[DWPoseTracker] = None
     active_model = "MediaPipe"
+    show_hud = True
+    show_landmarks = True
 
     canvas = DrawingCanvas(actual_w, actual_h)
     fps_counter = FPSCounter()
+    hands = HandAssociator()
     stabilizers: Dict[str, GestureStabilizer] = {}
     palm_hold_frames: Dict[str, int] = {}
+
+    def reset_tracking() -> None:
+        hands.previous.clear()
+        stabilizers.clear()
+        palm_hold_frames.clear()
+        for hand_key in canvas.active_keys():
+            canvas.reset_hand(hand_key)
 
     screenshot_dir = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -963,7 +840,7 @@ def main() -> None:
                     openpose_tracker = None
                     active_model = "MediaPipe"
                     readings = mp_tracker.process(frame)
-                    stabilizers.clear()
+                    reset_tracking()
             elif active_model.startswith("DWPose"):
                 readings = dwpose_tracker.process(frame)
             else:
@@ -971,55 +848,35 @@ def main() -> None:
             inference_ms = (time.perf_counter() - t_start) * 1000.0
 
             fps = fps_counter.tick()
-            active_hand_keys = set()
+            active_hands = hands.match(readings)
             should_clear = False
+            if show_landmarks:
+                draw_hands(frame, readings)
 
-            for i, reading in enumerate(readings):
-                hand_key = f"{reading.label}_{i}"
-                active_hand_keys.add(hand_key)
-
+            for hand_key, reading in active_hands.items():
                 if hand_key not in stabilizers:
                     stabilizers[hand_key] = GestureStabilizer()
 
                 finger_gesture = reading.single_finger_gesture
+                tool = stabilizers[hand_key].tool(finger_gesture)
+                if tool is not None:
+                    canvas.select_tool(hand_key, tool)
 
-                # 1. Ластик (большой палец)
-                if finger_gesture == 0:
+                if tool == 0:
                     smooth_point = canvas.smooth_point(hand_key, reading.thumb_tip)
                     canvas.erase_to(hand_key, smooth_point)
-                    cv2.circle(
-                        frame,
-                        smooth_point,
-                        max(canvas.brush_size * 2, 12),
-                        (255, 255, 255),
-                        2,
-                        cv2.LINE_AA,
-                    )
+                    cv2.circle(frame, smooth_point, max(canvas.brush_size * 3 // 2, 9),
+                               COLOR_TEXT, 1, cv2.LINE_AA)
 
-                # 2. Рисование (указательный палец)
-                elif finger_gesture == 1:
+                elif tool == 1:
                     smooth_point = canvas.smooth_point(hand_key, reading.index_tip)
                     canvas.stroke_to(hand_key, smooth_point)
-                    cv2.circle(
-                        frame,
-                        smooth_point,
-                        canvas.brush_size + 5,
-                        canvas.brush_color,
-                        2,
-                        cv2.LINE_AA,
-                    )
-                    cv2.circle(
-                        frame,
-                        smooth_point,
-                        3,
-                        canvas.brush_color,
-                        -1,
-                        cv2.LINE_AA,
-                    )
+                    cv2.circle(frame, smooth_point, canvas.brush_size // 2 + 3,
+                               canvas.brush_color, 1, cv2.LINE_AA)
                 else:
                     canvas.soft_release(hand_key)
 
-                # 3. Разовые действия (строго 1 раз за показ жеста)
+                # Разовые действия
                 triggered_action = stabilizers[hand_key].update(finger_gesture)
                 if triggered_action == 2:
                     current_color = BRUSH_COLORS.index(canvas.brush_color)
@@ -1030,7 +887,7 @@ def main() -> None:
                 elif triggered_action == 4:
                     canvas.resize_brush(-2)
 
-                # 4. Очистка холста при удержании открытой ладони 5 кадров подряд
+                # Очистка холста при удержании открытой ладони 5 кадров подряд
                 if reading.is_open_palm:
                     palm_hold_frames[hand_key] = palm_hold_frames.get(hand_key, 0) + 1
                     if palm_hold_frames[hand_key] == 5:
@@ -1038,14 +895,12 @@ def main() -> None:
                 else:
                     palm_hold_frames[hand_key] = 0
 
-                draw_pinch_indicator(frame, reading)
-
             for key in canvas.active_keys():
-                if key not in active_hand_keys:
+                if key not in active_hands:
                     canvas.reset_hand(key)
 
             for key in list(stabilizers.keys()):
-                if key not in active_hand_keys:
+                if key not in active_hands:
                     stabilizers.pop(key, None)
                     palm_hold_frames.pop(key, None)
 
@@ -1053,8 +908,10 @@ def main() -> None:
                 canvas.clear()
 
             canvas.composite_onto(frame)
-            draw_hud(frame, fps, inference_ms, readings, canvas, active_model)
-            draw_footer(frame)
+            if show_hud:
+                ordered = [active_hands[key] for key in sorted(active_hands)]
+                draw_hud(frame, fps, inference_ms, ordered, canvas, active_model)
+                draw_footer(frame)
 
             cv2.imshow(window_name, frame)
             key = cv2.waitKey(1) & 0xFF
@@ -1065,9 +922,7 @@ def main() -> None:
                         openpose_tracker.close()
                         openpose_tracker = None
                     active_model = "MediaPipe"
-                    stabilizers.clear()
-                    for hand_key in canvas.active_keys():
-                        canvas.reset_hand(hand_key)
+                    reset_tracking()
                     print("Selected model: MediaPipe")
 
             elif key == ord("2"):
@@ -1076,13 +931,12 @@ def main() -> None:
                     try:
                         openpose_tracker = OpenPoseBridge()
                         active_model = "OpenPose"
-                        stabilizers.clear()
-                        for hand_key in canvas.active_keys():
-                            canvas.reset_hand(hand_key)
+                        reset_tracking()
                         print("Selected model: OpenPose")
                     except Exception as error:
                         openpose_tracker = None
                         active_model = "MediaPipe"
+                        reset_tracking()
                         print(f"Could not start OpenPose: {error}")
 
             elif key == ord("3"):
@@ -1095,14 +949,17 @@ def main() -> None:
                         if dwpose_tracker is None:
                             dwpose_tracker = DWPoseTracker()
                         active_model = f"DWPose ({dwpose_tracker.active_device})"
-                        stabilizers.clear()
-                        for hand_key in canvas.active_keys():
-                            canvas.reset_hand(hand_key)
+                        reset_tracking()
                         print(f"Selected model: {active_model}")
                     except Exception as error:
                         active_model = "MediaPipe"
+                        reset_tracking()
                         print(f"Could not start DWPose: {error}")
 
+            elif key == ord("h"):
+                show_hud = not show_hud
+            elif key == ord("l"):
+                show_landmarks = not show_landmarks
             elif key == ord("q"):
                 break
 

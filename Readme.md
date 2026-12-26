@@ -5,70 +5,67 @@ to two hands in real time, draws landmarks, labels each hand as Left/Right, coun
 raised fingers, shows a live FPS counter — and turns your index finger into a pen
 so you can draw in mid-air.
 
-## Features
-- Real-time hand + finger landmark detection (21 points per hand)
-- Left/Right hand classification with confidence score
-- Per-hand finger-up counting (0–5)
-- **Air drawing**: point with only your index finger to draw on screen
-- **Gesture erase**: open palm clears the canvas
-- **Pinch distance**: live pixel distance between thumb and index tip
-- Adjustable brush color (4 presets) and brush size
-- Live FPS counter with smoothing
-- Clean on-screen HUD, mirrored camera view
-- Screenshot capture (`s` key)
-
-## Demo
-*(Add a GIF or screenshot here once you've recorded one — this is the first thing
-recruiters/visitors will look at.)*
-
 ## Setup
 
-```bash
-git clone <your-repo-url>
-cd hand-tracking
-pip install -r requirements.txt
+Run from the project directory on Windows with a webcam (DirectShow).
+
+```powershell
+python -m pip install -r requirements.txt
 python hand_tracking.py
 ```
 
-Requires a webcam. Tested on Python 3.9–3.12.
+MediaPipe runs by default. Optional DWPose support uses `rtmlib` and
+`onnxruntime-gpu` and downloads weights on first use. OpenPose requires a
+separate installation and Python 3.7 worker. Check `OPENPOSE_ROOT` and
+`OPENPOSE_PYTHON` in `hand_tracking.py` before selecting it.
 
 ## Controls
-| Key   | Action        |
-|-------|---------------|
-| q     | Quit          |
-| s     | Save screenshot to `./screenshots/` |
-| c     | Clear the drawing canvas |
-| 1–4   | Change brush color (cyan / magenta / yellow / white) |
-| + / - | Increase / decrease brush size |
+
+| Key | Action |
+|---|---|
+| `1` / `2` / `3` | Select MediaPipe / OpenPose / DWPose |
+| `h` | Toggle status panel and keyboard hints |
+| `l` | Toggle hand landmarks |
+| `s` | Save the current view in `screenshots/` |
+| `c` | Clear the canvas |
+| `q` | Quit |
 
 ## Gestures
-| Gesture | Effect |
+
+| Extended fingers | Action |
 |---|---|
-| Only index finger extended | Draws on the canvas, following your fingertip |
-| All five fingers extended (open palm) | Clears the canvas |
-| Thumb + index finger apart | Shows live pinch distance in pixels, with a connecting line |
+| Thumb alone | Erase |
+| Index alone | Draw |
+| Middle alone | Cycle color |
+| Ring alone | Increase brush size |
+| Pinky alone | Decrease brush size |
+| All five | Clear the canvas after five consecutive frames |
+
+Drawing and erasing start on the second consecutive frame. Hold a color or
+size gesture for four frames, then release it before repeating. The HUD
+shows the thumb-to-index distance in pixels when both tips are visible.
 
 ## How it works
-1. Each frame is captured from the webcam and flipped horizontally for a natural
-   mirror view.
-2. MediaPipe's `Hands` solution detects up to 2 hands and returns 21 3D landmarks
-   per hand, plus a Left/Right classification.
-3. Finger state is computed by comparing the y-coordinate (or x-coordinate, for the
-   thumb) of each fingertip landmark against its corresponding joint — if the tip is
-   "above" the joint, the finger is considered extended.
-4. When a hand's finger pattern matches "only index extended," its fingertip
-   position is pushed onto a persistent NumPy canvas as a line segment connecting
-   this frame's position to the last one — this is what makes the drawing appear
-   continuous instead of a series of disconnected dots.
-5. Pinch distance is just the Euclidean distance between the thumb tip and index
-   tip landmarks, converted from normalized coordinates to pixels.
-6. Results are drawn back onto the frame along with an FPS counter and HUD panel.
 
-## Possible extensions
-- Gesture recognition (e.g. thumbs up, peace sign, fist) mapped to actions
-- Volume/brightness control via pinch distance
-- Air-drawing / virtual whiteboard mode
-- Sign language letter recognition
+All trackers map 21 joints to the same landmark order. MediaPipe supplies
+image coordinates plus estimated depth scaled by frame width. DWPose and
+OpenPose supply 2D pixels and per-point confidence. The shared classifier
+in `hand_pose.py` checks joint angles and thumb reach relative to the palm.
+It does not rely on fingers pointing toward the top of the screen.
+
+Incomplete landmark sets can produce an unknown finger state (shown as
+`?`), which blocks single-finger actions and clearing. Edge-on views and
+occlusion can still confuse the underlying model, especially in 2D.
+
+The app matches wrists across adjacent frames and smooths each drawing
+trajectory separately. Changing tools starts a fresh stroke. Press `h` and
+`l` to see the drawing without the status panel or hand skeleton.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ## Tech stack
 - [MediaPipe](https://github.com/google/mediapipe) — hand landmark detection
